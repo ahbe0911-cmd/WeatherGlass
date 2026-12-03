@@ -1,5 +1,9 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/theme/app_theme.dart';
+import '../providers/weather_controller.dart';
+import 'weather_home_screen.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
@@ -8,17 +12,20 @@ import 'package:geocoding/geocoding.dart' as geo;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shamsi_date/shamsi_date.dart';
 
-class MeteoredDetailsScreen extends StatefulWidget {
+class MeteoredDetailsScreen extends ConsumerStatefulWidget {
   const MeteoredDetailsScreen({super.key});
   @override
-  State<MeteoredDetailsScreen> createState() => _MeteoredDetailsScreenState();
+  ConsumerState<MeteoredDetailsScreen> createState() => _MeteoredDetailsScreenState();
 }
 
-class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
+class _MeteoredDetailsScreenState extends ConsumerState<MeteoredDetailsScreen> with WidgetsBindingObserver {
   static const blue = Color(0xff24358b);
   double lat = 0, lon = 0;
   String city = 'انتخاب موقعیت';
   bool hasLocation = false, locating = false, cached = false;
+  bool followGps = true, locationFresh = false;
+  String? areaDetail;
+  DateTime? lastGpsAttempt;
   double? accuracy;
   DateTime? updated;
   String? locationNote;
@@ -29,26 +36,45 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
   int tab = 0;
 
   @override
-  void initState() { super.initState(); _restore(); }
+  void initState() { super.initState(); WidgetsBinding.instance.addObserver(this); _restore(); }
+
+  @override
+  void dispose() { WidgetsBinding.instance.removeObserver(this); super.dispose(); }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && followGps && !busy && !locating &&
+        (lastGpsAttempt == null || DateTime.now().difference(lastGpsAttempt!) > const Duration(minutes: 2))) {
+      _gps(requestPermission: false);
+    }
+  }
 
   Future<void> _restore() async {
     final p = await SharedPreferences.getInstance();
     if (!mounted) return;
     final a = p.getDouble('meteored_lat');
     final b = p.getDouble('meteored_lon');
+    final oldLat = p.getDouble('saved_latitude');
+    final oldLon = p.getDouble('saved_longitude');
     // Old releases silently saved Tehran even without a user selection.
     final selected = p.getBool('meteored_location_selected') ?? false;
     setState(() {
+      followGps = !selected || (p.getBool('meteored_follow_gps') ?? true);
       hasLocation = selected && a != null && b != null;
       if (hasLocation) {
         lat = a!; lon = b!;
         city = p.getString('meteored_city') ?? 'موقعیت ذخیره‌شده';
         accuracy = p.getDouble('meteored_accuracy');
+        areaDetail = p.getString('meteored_area_detail');
         updated = DateTime.tryParse(p.getString('meteored_updated') ?? '');
         final raw = p.getString('meteored_weather');
         if (raw != null) {
           try { weather = jsonDecode(raw) as Map<String, dynamic>; cached = true; } catch (_) {}
         }
+      }
+      if (!hasLocation && oldLat != null && oldLon != null) {
+        lat = oldLat; lon = oldLon; hasLocation = true;
+        city = 'مختصات ذخیره‌شده';
       }
       busy = false;
     });
@@ -56,10 +82,17 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
     if (!mounted) return;
     if (permission == LocationPermission.always || permission == LocationPermission.whileInUse) {
       // Retain a manually selected city until the user explicitly chooses GPS.
-      if (!hasLocation || p.getBool('meteored_follow_gps') == true) {
+      if (followGps) {
         await _gps(requestPermission: false);
         return;
       }
+    }
+    if (followGps && permission == LocationPermission.denied &&
+        !(p.getBool('dashboard_gps_permission_attempted') ?? false) &&
+        await Geolocator.isLocationServiceEnabled()) {
+      await p.setBool('dashboard_gps_permission_attempted', true);
+      if (mounted) await _gps();
+      return;
     }
     if (hasLocation) await _load();
     else if (mounted) setState(() => locationNote = 'برای شروع، موقعیت فعلی یا شهر دلخواه را انتخاب کنید.');
@@ -122,12 +155,13 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
     }
   }
 
-  Future<void> _select(double a, double b, String name, {required bool gps, double? meters}) async {
+  Future<void> _select(double a, double b, String name, {required bool gps, double? meters, String? detail}) async {
     if (!mounted) return;
     ++generation;
     final changed = !hasLocation || lat != a || lon != b;
     setState(() {
       lat = a; lon = b; city = name; hasLocation = true; accuracy = meters;
+      followGps = gps; locationFresh = gps; areaDetail = detail;
       if (changed) { weather = null; air = null; radar = null; updated = null; cached = false; }
       error = null;
     });
@@ -142,6 +176,10 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
     await p.setString('meteored_city', name);
     await p.setBool('meteored_location_selected', true);
     await p.setBool('meteored_follow_gps', gps);
+    await p.setDouble('saved_latitude', a);
+    await p.setDouble('saved_longitude', b);
+    if (detail != null) { await p.setString('meteored_area_detail', detail); }
+    else { await p.remove('meteored_area_detail'); }
     if (meters != null) { await p.setDouble('meteored_accuracy', meters); }
     else { await p.remove('meteored_accuracy'); }
     await _load();
@@ -149,7 +187,7 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
 
   Future<void> _gps({bool requestPermission = true}) async {
     if (locating || busy) return;
-    setState(() { locating = true; locationNote = null; });
+    setState(() { locating = true; locationNote = null; lastGpsAttempt = DateTime.now(); });
     try {
       if (!await Geolocator.isLocationServiceEnabled()) throw Exception('GPS خاموش است؛ آن را در تنظیمات فعال کنید.');
       var p = await Geolocator.checkPermission();
@@ -157,29 +195,42 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
       if (p == LocationPermission.denied || p == LocationPermission.deniedForever) {
         throw Exception('مجوز مکان داده نشده است؛ از تنظیمات یا جستجوی شهر استفاده کنید.');
       }
-      final v = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 20));
+      final v = await Geolocator.getCurrentPosition(locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 20)));
       if (!mounted) return;
-      String name = 'موقعیت فعلی';
+      String name = 'مختصات فعلی GPS';
+      String? detail;
+      bool approximate = false;
+      try { approximate = await Geolocator.getLocationAccuracy() == LocationAccuracyStatus.reduced; } catch (_) {}
       try {
         await geo.setLocaleIdentifier('fa_IR');
         final places = await geo.placemarkFromCoordinates(v.latitude, v.longitude).timeout(const Duration(seconds: 5));
         if (places.isNotEmpty) {
           final place = places.first;
           final parts = <String>{};
-          for (final value in [place.locality, place.subAdministrativeArea, place.administrativeArea]) {
+          for (final value in [place.locality, place.subAdministrativeArea, place.administrativeArea, place.country]) {
             if (value != null && value.trim().isNotEmpty) parts.add(value.trim());
           }
           if (parts.isNotEmpty) name = parts.join('، ');
+          final smaller = <String>{};
+          for (final value in [place.subLocality, place.thoroughfare]) {
+            if (value != null && value.trim().isNotEmpty && !parts.contains(value.trim())) smaller.add(value.trim());
+          }
+          if (smaller.isNotEmpty) detail = smaller.join('، ');
         }
       } catch (_) { /* Coordinates remain valid if reverse geocoding is unavailable. */ }
       if (!mounted) return;
-      setState(() => locationNote = v.accuracy > 1000 ? 'دقت مکان پایین است؛ مجوز مکان دقیق را بررسی کنید.' : null);
-      await _select(v.latitude, v.longitude, name, gps: true, meters: v.accuracy);
+      setState(() => locationNote = approximate || v.accuracy > 1000
+        ? 'مکان تقریبی است؛ مجوز مکان دقیق و GPS را بررسی کنید.'
+        : name == 'مختصات فعلی GPS' ? 'نام مکان از سرویس نقشه دریافت نشد؛ پیش‌بینی بر اساس مختصات زیر است.' : null);
+      await _select(v.latitude, v.longitude, name, gps: true, meters: v.accuracy, detail: detail);
     } catch (e) {
-      if (mounted) setState(() => locationNote = hasLocation
-        ? 'مکان فعلی دریافت نشد؛ از موقعیت ذخیره‌شده استفاده می‌شود.'
-        : 'مکان فعلی دریافت نشد؛ GPS و مجوز مکان را بررسی کنید یا شهر را جستجو کنید.');
+      if (mounted) setState(() {
+        locationFresh = false;
+        locationNote = hasLocation
+          ? 'مکان فعلی دریافت نشد؛ از موقعیت ذخیره‌شده استفاده می‌شود.'
+          : 'مکان فعلی دریافت نشد؛ GPS و مجوز مکان را بررسی کنید یا شهر را جستجو کنید.';
+      });
       if (hasLocation) await _load();
     } finally {
       if (mounted) setState(() => locating = false);
@@ -292,7 +343,19 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
           colors: [Color(0xff192b86), Color(0xff4054aa)]),
         borderRadius: BorderRadius.circular(26)),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(city, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700)),
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Icon(Icons.location_on_rounded, color: Colors.white, size: 22),
+          const SizedBox(width: 6),
+          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(city, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700)),
+            if (areaDetail != null) Text(areaDetail!, style: const TextStyle(color: Colors.white70, fontSize: 13)),
+            Text(followGps ? (locationFresh ? 'مختصات فعلی دستگاه' : 'آخرین موقعیت ذخیره‌شده') : 'شهر انتخاب‌شده',
+              style: const TextStyle(color: Colors.white70, fontSize: 12)),
+            if (hasLocation) Directionality(textDirection: TextDirection.ltr, child: Text(
+              fa(lat.toStringAsFixed(5)) + ' , ' + fa(lon.toStringAsFixed(5)),
+              style: const TextStyle(color: Colors.white70, fontSize: 11))),
+          ])),
+        ]),
         Text(updated == null ? 'زمان دریافت نامشخص' :
           (cached ? 'داده ذخیره‌شده • ' : 'آخرین دریافت • ') + fa(updated!.hour.toString().padLeft(2,'0') + ':' + updated!.minute.toString().padLeft(2,'0')),
           style: const TextStyle(color: Colors.white70, fontSize: 12)),
@@ -315,7 +378,7 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
           chip(Icons.water_drop_outlined, 'رطوبت ' + number(val(now,'relative_humidity_2m'), unit:'٪')),
           chip(Icons.air, number(val(now,'wind_speed_10m'), unit:' km/h', decimals:1)),
           chip(Icons.explore_outlined, wind(val(now,'wind_direction_10m'))),
-          if (accuracy != null) chip(Icons.my_location, 'دقت مکان ' + number(accuracy, unit:' متر')),
+          if (accuracy != null) chip(Icons.my_location, 'دقت تقریبی GPS ' + number(accuracy, unit:' متر')),
         ]),
       ]));
   }
@@ -363,7 +426,7 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
         FilledButton.icon(onPressed: locating ? null : () => _gps(), icon: const Icon(Icons.my_location), label: const Text('موقعیت فعلی')),
         TextButton.icon(onPressed: locating ? null : _search, icon: const Icon(Icons.search), label: const Text('جستجوی شهر')),
       ])));
-    return RefreshIndicator(onRefresh: () async { if (!busy && !locating) await _load(); }, child: ListView(
+    return RefreshIndicator(onRefresh: _refresh, child: ListView(
       padding: const EdgeInsets.fromLTRB(14,12,14,24),
       physics: const AlwaysScrollableScrollPhysics(),children: [
       hero(now),
@@ -447,6 +510,64 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
     ]);
   }
 
+  Future<void> _refresh() async {
+    if (busy || locating) return;
+    if (followGps) { await _gps(); }
+    else { await _load(); }
+  }
+
+  Future<void> _openGlass() async {
+    if (busy || locating) return;
+    ref.invalidate(weatherControllerProvider);
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => Theme(
+      data: AppTheme.dark,
+      child: Scaffold(
+        backgroundColor: const Color(0xff183a60),
+        appBar: AppBar(title: const Text('نمای شیشه‌ای')),
+        body: const WeatherHomeScreen(),
+      ),
+    )));
+  }
+
+  Widget settings() => ListView(
+    padding: const EdgeInsets.all(14),
+    children: [
+      section('ظاهر برنامه', 'نمای کامل، صفحه اصلی و پیش‌فرض برنامه است.'),
+      card(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(Icons.dashboard_outlined, color: blue),
+          title: Text('نمای کامل هواشناسی'),
+          subtitle: Text('نمای اصلی و پیش‌فرض'),
+          trailing: Icon(Icons.check_circle, color: blue),
+        ),
+        const Divider(),
+        OutlinedButton.icon(
+          onPressed: busy || locating ? null : _openGlass,
+          icon: const Icon(Icons.blur_on_rounded),
+          label: const Text('نمای شیشه‌ای'),
+        ),
+        const Text('نمای قبلی همراه با پس‌زمینه و انیمیشن‌های آب‌وهوا'),
+      ])),
+      section('موقعیت مکانی', 'پیش‌بینی بر اساس مختصات موقعیت انتخاب‌شده'),
+      card(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text(city, style: const TextStyle(fontWeight: FontWeight.bold)),
+        if (areaDetail != null) Text(areaDetail!),
+        if (hasLocation) Text('عرض: ' + fa(lat.toStringAsFixed(5)) + '  طول: ' + fa(lon.toStringAsFixed(5))),
+        if (accuracy != null) Text('دقت تقریبی GPS: ' + number(accuracy, unit:' متر')),
+        const SizedBox(height: 8),
+        FilledButton.icon(onPressed: busy || locating ? null : () => _gps(),
+          icon: const Icon(Icons.my_location), label: const Text('شناسایی موقعیت فعلی')),
+        OutlinedButton.icon(onPressed: busy || locating ? null : _search,
+          icon: const Icon(Icons.search), label: const Text('جستجوی شهر')),
+        TextButton(onPressed: () async { await Geolocator.openLocationSettings(); }, child: const Text('تنظیمات GPS دستگاه')),
+        TextButton(onPressed: () async { await Geolocator.openAppSettings(); }, child: const Text('مجوز موقعیت دقیق برنامه')),
+      ])),
+      section('درباره برنامه', 'WeatherGlass • Open-Meteo'),
+      card(const Text('نام مکان از سرویس مکان‌یابی دستگاه دریافت می‌شود. در صورت ناموجود بودن، مختصات GPS نمایش داده می‌شود. دقت مدل هواشناسی با دقت GPS یکسان نیست.')),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) => Theme(
     data: ThemeData(useMaterial3:true, fontFamily:'Vazirmatn', colorScheme:ColorScheme.fromSeed(seedColor:blue,brightness:Brightness.light),
@@ -462,7 +583,7 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
               icon: const Icon(Icons.search)),
           IconButton(onPressed: busy || locating ? null : () => _gps(), tooltip: 'موقعیت فعلی',
               icon: const Icon(Icons.my_location)),
-          IconButton(onPressed: busy || locating || !hasLocation ? null : _load, tooltip:'به‌روزرسانی',
+          IconButton(onPressed: busy || locating || !hasLocation ? null : _refresh, tooltip:'به‌روزرسانی',
               icon: const Icon(Icons.refresh)),
         ],
       ),
@@ -472,7 +593,7 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
         if (error != null) Padding(padding: const EdgeInsets.all(8),
             child: Text(error!, style: const TextStyle(color: Colors.red))),
         Expanded(child: IndexedStack(index: tab, children: [
-          days(), radarMap(), airInfo(),
+          days(), radarMap(), airInfo(), settings(),
         ])),
       ]),
       bottomNavigationBar: NavigationBar(
@@ -482,6 +603,7 @@ class _MeteoredDetailsScreenState extends State<MeteoredDetailsScreen> {
           NavigationDestination(icon: Icon(Icons.wb_sunny_outlined), label: 'پیش‌بینی'),
           NavigationDestination(icon: Icon(Icons.radar), label: 'رادار'),
           NavigationDestination(icon: Icon(Icons.air), label: 'کیفیت هوا'),
+          NavigationDestination(icon: Icon(Icons.settings_outlined), label: 'تنظیمات'),
         ],
       ),
     ),
