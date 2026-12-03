@@ -44,7 +44,7 @@ yaml = pubspec.read_text(encoding="utf-8")
 for name, version in (
     ("flutter_map", "^7.0.2"),
     ("latlong2", "^0.9.1"),
-    ("geocoding", "^3.0.0"),
+    ("geocoding", "4.0.0"),
 ):
     if name + ":" not in yaml:
         if "dev_dependencies:" not in yaml:
